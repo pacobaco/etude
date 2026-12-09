@@ -1,4 +1,5 @@
 import Link from "next/link";
+import { EtudeScholaButton } from "./EtudeScholaButton";
 
 export function SiteHeader() {
   return (
@@ -8,9 +9,12 @@ export function SiteHeader() {
         <img src="/brand/emblem.svg" alt="" width={40} height={40} className="site-emblem" />
         <span className="site-wordmark">Etude</span>
       </Link>
-      <a className="site-credit" href="https://sagadoglabs.com" rel="noopener">
-        by Saga Dog Labs
-      </a>
+      <span style={{ display: "flex", alignItems: "center", gap: "0.9rem" }}>
+        <EtudeScholaButton />
+        <a className="site-credit" href="https://sagadoglabs.com" rel="noopener">
+          by Saga Dog Labs
+        </a>
+      </span>
     </div>
   );
 }
