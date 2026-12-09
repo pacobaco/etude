@@ -199,3 +199,19 @@ select { font: inherit; border: 1px solid var(--line); border-radius: 0.5rem; pa
   .progress-row { grid-template-columns: 1fr; }
   .stage { padding: 0.8rem 0.6rem; }
 }
+
+/* ---- Microphone play-along ---- */
+.playalong-intro { display: flex; flex-direction: column; gap: 0.5rem; }
+.input-toggle { align-self: flex-start; }
+.mic-row { display: flex; gap: 0.6rem; align-items: center; }
+.mic-meter { display: flex; align-items: center; gap: 0.6rem; width: 18rem; max-width: 100%; }
+.mic-meter .meter { position: relative; flex: 1; height: 0.6rem; border-radius: 999px; background: rgba(40, 30, 20, 0.12); overflow: hidden; }
+.mic-meter .meter i { position: absolute; inset: 0 auto 0 0; background: rgba(120, 110, 100, 0.55); transition: width 80ms linear; }
+.mic-meter .meter i.live { background: #4f8a4b; }
+.mic-meter .meter b { position: absolute; top: -2px; bottom: -2px; width: 2px; background: var(--accent); }
+.mic-meter .heard { font-variant-numeric: tabular-nums; min-width: 5.5rem; font-weight: 600; color: var(--ebony-soft); }
+.mic-settings { flex-basis: 100%; display: grid; grid-template-columns: repeat(auto-fit, minmax(12rem, 1fr)); gap: 0.8rem 1.2rem; padding-top: 0.6rem; border-top: 1px dashed rgba(200, 116, 47, 0.4); }
+.mic-settings .ctl { display: flex; flex-direction: column; gap: 0.3rem; }
+.mic-settings small { color: var(--ebony-soft); }
+.a4-row { display: flex; gap: 0.4rem; align-items: center; }
+.a4-row input { width: 5rem; }

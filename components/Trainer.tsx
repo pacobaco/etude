@@ -5,9 +5,21 @@ import type { OpenSheetMusicDisplay } from "opensheetmusicdisplay";
 import type { PieceData, PieceMeta, Segment } from "@/lib/pieces";
 import { getEngine } from "@/lib/audio";
 import { getMastered, resetPiece, setMastered } from "@/lib/progress";
+import { DEFAULT_MIC_SETTINGS, freqToMidi, midiName as noteName, type MicSettings } from "@/lib/mic";
+import { startMic, type MicHandle } from "@/lib/micInput";
 
 type Hands = "both" | "right" | "left";
 type Step = { q: number };
+type InputMode = "midi" | "mic";
+type MicState = "off" | "starting" | "on" | "denied" | "unsupported";
+
+function loadMicSettings(): MicSettings {
+  try {
+    const raw = window.localStorage.getItem("etude-mic");
+    if (raw) return { ...DEFAULT_MIC_SETTINGS, ...JSON.parse(raw) };
+  } catch {}
+  return DEFAULT_MIC_SETTINGS;
+}
 
 const EPS = 1e-4;
 
@@ -42,6 +54,20 @@ export function Trainer({ meta }: { meta: PieceMeta }) {
   const [follow, setFollow] = useState(false);
   const [followStats, setFollowStats] = useState({ hit: 0, total: 0, wrong: 0, done: false });
   const [lastWrong, setLastWrong] = useState(false);
+
+  // Play-along (microphone)
+  const [inputMode, setInputMode] = useState<InputMode>("midi");
+  const [micState, setMicState] = useState<MicState>("off");
+  const [micSettings, setMicSettings] = useState<MicSettings>(() =>
+    // only rendered once the student picks "Microphone", so no hydration mismatch
+    typeof window === "undefined" ? DEFAULT_MIC_SETTINGS : loadMicSettings(),
+  );
+  const [micLevel, setMicLevel] = useState(-100);
+  const [micHeard, setMicHeard] = useState<string>("");
+  const [calibrating, setCalibrating] = useState(false);
+  const micRef = useRef<MicHandle | null>(null);
+  const calRef = useRef<number[] | null>(null);
+  const uiTick = useRef(0);
 
   const scoreRef = useRef<HTMLDivElement>(null);
   const osmdRef = useRef<OpenSheetMusicDisplay | null>(null);
@@ -292,6 +318,52 @@ export function Trainer({ meta }: { meta: PieceMeta }) {
     }
   }, [groups, moveCursorTo]);
 
+  const micTarget = useCallback(
+    (i: number) => {
+      const g = groups[i];
+      if (!g) return [] as number[];
+      return micSettings.mode === "melody" ? [Math.max(...g.pitches)] : g.pitches;
+    },
+    [groups, micSettings.mode],
+  );
+
+  /** Shared by MIDI and mic: some expected pitches were heard. */
+  const followHit = useCallback(
+    (pitches: number[]) => {
+      const st = followRef.current;
+      const g = groups[st.idx];
+      if (!g) return;
+      const need = inputMode === "mic" ? micTarget(st.idx) : g.pitches;
+      pitches.forEach((p) => need.includes(p) && st.pressed.add(p));
+      if (need.every((p) => st.pressed.has(p))) {
+        st.hit++;
+        st.idx++;
+        st.pressed = new Set();
+        const next = groups[st.idx];
+        if (next) {
+          const target = stepsRef.current.findIndex((s) => s.q >= next.t - EPS);
+          if (target >= 0) moveCursorTo(target);
+        }
+        if (inputMode === "mic") micRef.current?.detector.setTarget(micTarget(st.idx));
+      }
+      const done = st.idx >= groups.length;
+      setFollowStats({ hit: st.hit, total: groups.length, wrong: st.wrong, done });
+      if (done && seg) {
+        setFollow(false);
+        if (st.wrong === 0) markMastered(seg.n, `Clean run! Segment ${seg.n} marked mastered.`);
+      }
+    },
+    [groups, inputMode, micTarget, moveCursorTo, markMastered, seg],
+  );
+
+  const followWrong = useCallback(() => {
+    const st = followRef.current;
+    st.wrong++;
+    setLastWrong(true);
+    window.setTimeout(() => setLastWrong(false), 250);
+    setFollowStats({ hit: st.hit, total: groups.length, wrong: st.wrong, done: false });
+  }, [groups.length]);
+
   const onMidi = useCallback(
     (e: MIDIMessageEvent) => {
       const d = e.data;
@@ -301,36 +373,98 @@ export function Trainer({ meta }: { meta: PieceMeta }) {
       const pitch = d[1];
       const engine = getEngine();
       if (engine.T) engine.note(meta.instrument, pitch, 0.6, engine.T.now(), Math.min(1, d[2] / 110));
-      if (!follow) return;
-      const st = followRef.current;
-      const g = groups[st.idx];
+      if (!follow || inputMode !== "midi") return;
+      const g = groups[followRef.current.idx];
       if (!g) return;
-      if (g.pitches.includes(pitch)) {
-        st.pressed.add(pitch);
-        if (g.pitches.every((p) => st.pressed.has(p))) {
-          st.hit++;
-          st.idx++;
-          st.pressed = new Set();
-          const next = groups[st.idx];
-          if (next) {
-            const target = stepsRef.current.findIndex((s) => s.q >= next.t - EPS);
-            if (target >= 0) moveCursorTo(target);
-          }
-        }
-      } else {
-        st.wrong++;
-        setLastWrong(true);
-        window.setTimeout(() => setLastWrong(false), 250);
-      }
-      const done = st.idx >= groups.length;
-      setFollowStats({ hit: st.hit, total: groups.length, wrong: st.wrong, done });
-      if (done && seg) {
-        setFollow(false);
-        if (st.wrong === 0) markMastered(seg.n, `Clean run! Segment ${seg.n} marked mastered.`);
-      }
+      if (g.pitches.includes(pitch)) followHit([pitch]);
+      else followWrong();
     },
-    [follow, groups, meta.instrument, moveCursorTo, markMastered, seg],
+    [follow, inputMode, groups, meta.instrument, followHit, followWrong],
   );
+
+  // ---- Play-along with the microphone ------------------------------------------
+  const followLive = useRef(false);
+  useEffect(() => {
+    followLive.current = follow;
+  }, [follow]);
+  const micCbRef = useRef({ followHit, followWrong });
+  useEffect(() => {
+    micCbRef.current = { followHit, followWrong };
+  }, [followHit, followWrong]);
+
+  const updateMic = useCallback((patch: Partial<MicSettings>) => {
+    setMicSettings((cur) => {
+      const next = { ...cur, ...patch };
+      try {
+        window.localStorage.setItem("etude-mic", JSON.stringify(next));
+      } catch {}
+      if (micRef.current) micRef.current.detector.settings = { ...next };
+      return next;
+    });
+  }, []);
+
+  const stopMic = useCallback(() => {
+    micRef.current?.stop();
+    micRef.current = null;
+    setMicState("off");
+    setMicLevel(-100);
+    setMicHeard("");
+  }, []);
+
+  const connectMic = useCallback(async () => {
+    setMicState("starting");
+    try {
+      const handle = await startMic(micSettings, (info, event) => {
+        // calibration: collect clear YIN readings
+        if (calRef.current && info.yin && info.yin.clarity > 0.85) calRef.current.push(info.yin.freq);
+        if (++uiTick.current % 4 === 0) {
+          setMicLevel(info.db);
+          const a4 = micRef.current?.detector.settings.a4 ?? 440;
+          if (info.yin && info.yin.clarity > 0.8) {
+            const m = freqToMidi(info.yin.freq, a4);
+            const c = Math.round((m - Math.round(m)) * 100);
+            setMicHeard(`${noteName(m)} ${c >= 0 ? "+" : "−"}${Math.abs(c)}¢`);
+          } else if (info.db < (micRef.current?.detector.settings.gateDb ?? -50)) setMicHeard("");
+        }
+        if (!event || !followLive.current) return;
+        if (event.type === "match") micCbRef.current.followHit(event.pitches);
+        else micCbRef.current.followWrong();
+      });
+      micRef.current = handle;
+      setMicState("on");
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : String(e);
+      setMicState(msg === "unsupported" ? "unsupported" : "denied");
+    }
+  }, [micSettings]);
+
+  useEffect(() => () => micRef.current?.stop(), []);
+
+  useEffect(() => {
+    if (follow && inputMode === "mic") micRef.current?.detector.setTarget(micTarget(followRef.current.idx));
+  }, [follow, inputMode, micTarget]);
+
+  const calibrate = useCallback(() => {
+    calRef.current = [];
+    setCalibrating(true);
+    window.setTimeout(() => {
+      const vals = (calRef.current ?? []).sort((a, b) => a - b);
+      calRef.current = null;
+      setCalibrating(false);
+      if (vals.length < 10) {
+        setToast("Calibration heard nothing steady. Hold one note (an A is ideal) for two seconds.");
+        window.setTimeout(() => setToast(null), 4000);
+        return;
+      }
+      const f = vals[vals.length >> 1];
+      const m = Math.round(freqToMidi(f, 440));
+      const a4 = Math.round(10 * f * Math.pow(2, (69 - m) / 12)) / 10;
+      if (a4 < 415 || a4 > 466) return;
+      updateMic({ a4 });
+      setToast(`Tuned to your instrument: A4 = ${a4} Hz (heard ${noteName(m)}).`);
+      window.setTimeout(() => setToast(null), 4000);
+    }, 2200);
+  }, [updateMic]);
 
   const onMidiRef = useRef(onMidi);
   useEffect(() => {
@@ -363,8 +497,9 @@ export function Trainer({ meta }: { meta: PieceMeta }) {
   const startFollow = useCallback(async () => {
     await stop();
     resetFollow();
+    if (inputMode === "mic") micRef.current?.detector.setTarget(micTarget(0));
     setFollow(true);
-  }, [resetFollow, stop]);
+  }, [resetFollow, stop, inputMode, micTarget]);
 
   // ---- UI ---------------------------------------------------------------------
   const go = (i: number) => {
@@ -522,30 +657,99 @@ export function Trainer({ meta }: { meta: PieceMeta }) {
       </div>
 
       <div className="playalong">
-        <div>
+        <div className="playalong-intro">
           <h3>Play along</h3>
-          <p>
-            Plug in a MIDI keyboard (Chrome or Edge) and the cursor waits for you: play each note or chord of the segment
-            {isPiano && hands !== "both" ? ` (${hands} hand only)` : ""} and it moves on. A clean run marks the segment
-            mastered.
-          </p>
+          <div className="seg-toggle input-toggle" role="radiogroup" aria-label="Play-along input">
+            {(["midi", "mic"] as InputMode[]).map((m) => (
+              <button
+                key={m}
+                role="radio"
+                aria-checked={inputMode === m}
+                className={inputMode === m ? "on" : ""}
+                onClick={() => {
+                  setFollow(false);
+                  setInputMode(m);
+                }}
+              >
+                {m === "midi" ? "MIDI keyboard" : "Microphone"}
+              </button>
+            ))}
+          </div>
+          {inputMode === "midi" ? (
+            <p>
+              Plug in a MIDI keyboard (Chrome or Edge) and the cursor waits for you: play each note or chord of the segment
+              {isPiano && hands !== "both" ? ` (${hands} hand only)` : ""} and it moves on. A clean run marks the segment
+              mastered.
+            </p>
+          ) : (
+            <p>
+              Play your acoustic {meta.instrument} near the device&apos;s microphone. The cursor waits for each note or
+              chord{isPiano && hands !== "both" ? ` (${hands} hand only)` : ""}; wrong notes flash red, and a clean run
+              marks the segment mastered. Each note needs a fresh attack, so re-strike repeated notes.
+            </p>
+          )}
         </div>
         <div className="playalong-actions">
-          {midiState !== "on" ? (
-            <button onClick={connectMidi}>Connect MIDI keyboard</button>
-          ) : !follow ? (
-            <button className="primary" onClick={startFollow} disabled={!scoreReady}>
-              Start play-along
-            </button>
+          {inputMode === "midi" ? (
+            <>
+              {midiState !== "on" ? (
+                <button onClick={connectMidi}>Connect MIDI keyboard</button>
+              ) : !follow ? (
+                <button className="primary" onClick={startFollow} disabled={!scoreReady}>
+                  Start play-along
+                </button>
+              ) : (
+                <button onClick={() => setFollow(false)}>End play-along</button>
+              )}
+              <small>
+                {midiState === "unsupported" && "This browser has no Web MIDI. Try Chrome or Edge on a computer."}
+                {midiState === "denied" && "MIDI access was blocked."}
+                {midiState === "no-input" && "No MIDI keyboard found yet. Plug one in."}
+                {midiState === "on" && `Connected: ${midiName}`}
+              </small>
+            </>
           ) : (
-            <button onClick={() => setFollow(false)}>End play-along</button>
+            <>
+              <div className="mic-row">
+                {micState !== "on" ? (
+                  <button onClick={connectMic} disabled={micState === "starting"}>
+                    {micState === "starting" ? "Opening mic…" : "🎙 Turn on microphone"}
+                  </button>
+                ) : !follow ? (
+                  <button className="primary" onClick={startFollow} disabled={!scoreReady}>
+                    Start play-along
+                  </button>
+                ) : (
+                  <button onClick={() => setFollow(false)}>End play-along</button>
+                )}
+                {micState === "on" && (
+                  <button className="link" onClick={stopMic}>
+                    Mic off
+                  </button>
+                )}
+              </div>
+              {micState === "on" && (
+                <div className="mic-meter" aria-label="Input level">
+                  <div className="meter">
+                    <i
+                      className={micLevel >= micSettings.gateDb ? "live" : ""}
+                      style={{ width: `${Math.max(0, Math.min(100, ((micLevel + 80) / 80) * 100))}%` }}
+                    />
+                    <b style={{ left: `${((micSettings.gateDb + 80) / 80) * 100}%` }} title="Sensitivity threshold" />
+                  </div>
+                  <span className="heard">{micHeard || "…"}</span>
+                </div>
+              )}
+              <small>
+                {micState === "denied" && "Microphone access was blocked. Allow it in the browser's address bar."}
+                {micState === "unsupported" && "This browser can't open the microphone."}
+                {micState === "on" &&
+                  (micSettings.mode === "chords"
+                    ? "Chord checking is experimental: if it stalls on chords, switch to “Top note only”."
+                    : "Checking only the top note of each chord.")}
+              </small>
+            </>
           )}
-          <small>
-            {midiState === "unsupported" && "This browser has no Web MIDI. Try Chrome or Edge on a computer."}
-            {midiState === "denied" && "MIDI access was blocked."}
-            {midiState === "no-input" && "No MIDI keyboard found yet. Plug one in."}
-            {midiState === "on" && `Connected: ${midiName}`}
-          </small>
           {(follow || followStats.done) && (
             <p className="follow-stats">
               {followStats.hit}/{followStats.total} notes · {followStats.wrong} wrong
@@ -553,6 +757,65 @@ export function Trainer({ meta }: { meta: PieceMeta }) {
             </p>
           )}
         </div>
+        {inputMode === "mic" && (
+          <div className="mic-settings">
+            <label className="ctl">
+              <span>Check</span>
+              <select value={micSettings.mode} onChange={(e) => updateMic({ mode: e.target.value as MicSettings["mode"] })}>
+                <option value="chords">Every note of each chord</option>
+                <option value="melody">Top note only</option>
+              </select>
+            </label>
+            <label className="ctl">
+              <span>Sensitivity · ignore below {micSettings.gateDb} dB</span>
+              <input
+                type="range"
+                min={-75}
+                max={-25}
+                step={1}
+                value={-100 - micSettings.gateDb}
+                onChange={(e) => updateMic({ gateDb: -100 - Number(e.target.value) })}
+                aria-label="Sensitivity"
+              />
+            </label>
+            <label className="ctl">
+              <span>Tuning tolerance · ±{micSettings.tolCents}¢</span>
+              <input
+                type="range"
+                min={15}
+                max={50}
+                step={5}
+                value={micSettings.tolCents}
+                onChange={(e) => updateMic({ tolCents: Number(e.target.value) })}
+              />
+            </label>
+            <label className="ctl">
+              <span>A4 reference (Hz)</span>
+              <span className="a4-row">
+                <input
+                  type="number"
+                  min={415}
+                  max={466}
+                  step={0.5}
+                  value={micSettings.a4}
+                  onChange={(e) => {
+                    const v = Number(e.target.value);
+                    if (v >= 415 && v <= 466) updateMic({ a4: v });
+                  }}
+                />
+                <button onClick={calibrate} disabled={micState !== "on" || calibrating}>
+                  {calibrating ? "Listening…" : "Calibrate"}
+                </button>
+                {micSettings.a4 !== 440 && (
+                  <button className="link" onClick={() => updateMic({ a4: 440 })}>
+                    440
+                  </button>
+                )}
+              </span>
+              <small>Calibrate: hold one note (an A is ideal) for two seconds.</small>
+            </label>
+          </div>
+        )}
       </div>
 
       <div className="progress-row">
